@@ -100,3 +100,4 @@ Thumbs.db
 *.pfx
 .env
 .env.*
+/launcher/

@@ -1,22 +1,20 @@
-# MyGame Launcher
+# MyGame VIctory Runtime
 
-Windows desktop launcher and a custom VIctory runtime based on [VIctory-MA](https://github.com/MahanYTT/VIctory-MA). The launcher sets up compatible runtimes and runs a local copy of the game you supply. Game downloads, game assets, and vendor SDKs are separate.
+Custom Windows compatibility runtime based on [VIctory-MA](https://github.com/MahanYTT/VIctory-MA). Bring your own compatible Xbox Series game files. The downloads contain the runtime and a Windows start script.
 
 ## Get started
 
-1. Download the launcher and runtime from [Releases](https://github.com/saifzetoney-ui/mygame-launcher/releases), or build them from source.
-2. In the launcher, set **Package root** to a folder outside this checkout and put the custom `victory.exe` in its `VIctory-MA` subfolder.
-3. Set **Game executable** to `game_scarlett_master.exe` from your own compatible Xbox Series game files. Choose **Custom VIctory** and press **Play**.
-4. Use **Downloads & Runtime Setup** for optional runtime and SDK setup. The downloadable `cool_fox` builds there come from its own GitHub Releases.
+1. Download and extract the runtime ZIP from [Releases](https://github.com/saifzetoney-ui/mygame-launcher/releases).
+2. Put your own compatible game files in a `game` folder next to `victory.exe` and `Play-Game.cmd`.
+3. Double-click **`Play-Game.cmd`**. If your game is already in a different folder, drag its `game_scarlett_master.exe` onto the script instead.
+
+The script requests the Series S profile with a 30 FPS cap and DLSS off. Game files and optional vendor SDKs are supplied separately.
 
 ```powershell
 cargo build --release --locked -p victory
-cd launcher
-npm ci
-npm run dist
 ```
 
-The custom runtime is built to `target/release/victory.exe`. The launcher installers are built to `launcher/release`. The launcher starts without a key. Developers can run `npm run init-keys` in the launcher directory if they want to test optional activation with their own keys.
+The custom runtime is built to `target/release/victory.exe`.
 
 The runtime keeps its original GPL-3.0-or-later license and contributor history. The original VIctory-MA documentation follows.
 

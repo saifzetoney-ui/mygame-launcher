@@ -917,6 +917,10 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Bindless buffer span tables rebuilt and reused.
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_SPANS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Passes after which every buffer slot of the heap was looked at again.
 const HEAP_ROUND: u64 = 16;
 
@@ -955,7 +959,7 @@ pub(crate) struct BufferSweep {
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
-    last_spans: usize,
+    spans: crate::host::ByCopy<crate::host::aside::Refresh>,
 }
 
 impl<T> HeapRanges<T> {
@@ -964,13 +968,13 @@ impl<T> HeapRanges<T> {
         self.dense.clear();
     }
 
-    fn remove(&mut self, slot: usize) {
+    fn remove(&mut self, slot: usize) -> bool {
         if slot >= self.index.len() {
-            return;
+            return false;
         }
         let idx = self.index[slot];
         if idx == u32::MAX {
-            return;
+            return false;
         }
         self.index[slot] = u32::MAX;
         let idx = idx as usize;
@@ -978,6 +982,7 @@ impl<T> HeapRanges<T> {
         if let Some((moved_slot, _)) = self.dense.get(idx) {
             self.index[*moved_slot as usize] = idx as u32;
         }
+        true
     }
 
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
@@ -998,15 +1003,25 @@ impl<T> HeapRanges<T> {
         }
     }
 
-    /// Forgets the slots of one of `parts` parts
-    /// (`HostHeap::buffer_slots_of`).
-    fn forget_part(&mut self, part: u32, parts: u32) {
+    /// Forgets slots absent from the sorted snapshot for this partition.
+    fn prune_part(&mut self, part: u32, parts: u32, mut live: &[u32]) -> bool {
         let mut slot = part as usize;
         let step = parts as usize;
+        let mut changed = false;
         while slot < self.index.len() {
-            self.remove(slot);
+            if live.first() == Some(&(slot as u32)) {
+                live = &live[1..];
+            } else {
+                changed |= self.remove(slot);
+            }
             slot += step;
         }
+        changed
+    }
+
+    fn get(&self, slot: u32) -> Option<&(T, u64, u64)> {
+        let index = *self.index.get(slot as usize)?;
+        self.dense.get(index as usize).map(|(_, range)| range)
     }
 
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
@@ -1045,7 +1060,7 @@ mod heap_range_tests {
         let parts = HEAP_ROUND as u32;
         for pass in 1..=HEAP_ROUND {
             let part = (pass % HEAP_ROUND) as u32;
-            ranges.forget_part(part, parts);
+            ranges.prune_part(part, parts, &[]);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
                 assert!(ranges.is_none(slot), "slot {slot} not forgotten");
                 ranges.set(slot, Some(((), pass, pass)));
@@ -1069,8 +1084,21 @@ mod heap_range_tests {
         assert_eq!(ranges.slots_where(|&taken| taken), [5, 9]);
         assert_eq!(ranges.slots_where(|&taken| !taken), [2]);
         // Part 1 of 4 is 1, 5, 9: the pass looks at those anyway.
-        ranges.forget_part(1, 4);
+        ranges.prune_part(1, 4, &[]);
         assert!(ranges.slots_where(|&taken| taken).is_empty());
+    }
+
+    #[test]
+    fn keep_live_slots_when_revalidating_a_partition() {
+        let mut ranges = HeapRanges::default();
+        ranges.set(1, Some(('a', 0, 10)));
+        ranges.set(5, Some(('b', 20, 30)));
+        ranges.set(6, Some(('c', 40, 50)));
+        assert!(!ranges.prune_part(1, 4, &[1, 5, 9]));
+        assert!(ranges.prune_part(1, 4, &[5, 9]));
+        assert!(ranges.get(1).is_none());
+        assert_eq!(ranges.get(5), Some(&('b', 20, 30)));
+        assert_eq!(ranges.get(6), Some(&('c', 40, 50)));
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
@@ -1701,18 +1729,23 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, spans } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    let mut rebuild = all;
     let mut slots = if all {
         ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of(part, parts);
-        slots.extend(changed);
+        rebuild |= ranges.prune_part(part, parts, &slots);
+        if !changed.is_empty() {
+            slots.extend(changed);
+            slots.sort_unstable();
+            slots.dedup();
+        }
         slots
     } else {
         changed
@@ -1829,7 +1862,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             range
         });
-        ranges.set(index, range);
+        let same = match (ranges.get(index), &range) {
+            (Some((a, from, to)), Some((b, lo, hi))) => std::sync::Arc::ptr_eq(a, b) && (from, to) == (lo, hi),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            ranges.set(index, range);
+            rebuild = true;
+        }
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
@@ -1837,19 +1878,21 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-        std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
-    let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
+    // Revalidation can find the same views again. Their refresh intervals
+    // stay valid until a slot changes, disappears, or gets a different copy.
+    #[cfg(feature = "diagnostics")]
+    HEAP_SPANS[usize::from(!rebuild)].fetch_add(1, Ordering::Relaxed);
+    if rebuild {
+        spans.clear();
+        for (shadow, from, to) in ranges.ranges() {
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+            span.1 = span.1.min(*from);
+            span.2 = span.2.max(*to);
+        }
     }
+    let views = ranges.dense.len() as u64;
     let copies = spans.len();
-    *last_spans = copies;
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -1864,7 +1907,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut found = Vec::with_capacity(spans.len());
     if every > 1 {
         let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
-        for (_, (shadow, from, to)) in spans {
+        for (shadow, from, to) in spans.values().cloned() {
             if shadow.unwatched() {
                 let id = shadow.id();
                 if let Some(&(last, low, high)) = unwatched.get(&id)
@@ -1883,11 +1926,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if !unwatched.is_empty() {
             unwatched.clear();
         }
-        for (_, (shadow, from, to)) in spans {
+        for (shadow, from, to) in spans.values().cloned() {
             let end = to.min(from + shadow.left(from));
             found.push((shadow, from, end));
         }
     }
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    // The first pass and every growth of the set by half.
+    let seen = LOGGED.load(Ordering::Relaxed);
+    let bytes = (views > seen + seen / 2).then(|| spans.values().map(|s| s.2 - s.1).sum::<u64>());
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
@@ -1896,11 +1943,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
         sum.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
     }
-    static LOGGED: AtomicU64 = AtomicU64::new(0);
-    // The first pass and every growth of the set by half.
-    let seen = LOGGED.load(Ordering::Relaxed);
-    if u64::from(views) > seen + seen / 2 {
-        LOGGED.store(u64::from(views), Ordering::Relaxed);
+    if let Some(bytes) = bytes {
+        LOGGED.store(views, Ordering::Relaxed);
         tracing::info!(
             slots = slots.len(),
             views,
@@ -3419,7 +3463,8 @@ impl State {
                 };
                 if let View::Placed(_, resource, desc) = &*view {
                     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                    let len = crate::resource::placed_bytes(resource).unwrap_or(1);
+                    let first = crate::resource::first_mip(desc);
+                    let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
                     if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                         host.restore_pending_list_flip(item);
                         continue;
@@ -3430,7 +3475,8 @@ impl State {
                     if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&*view)) {
                         let resource = resource as This;
                         let texture = crate::resource::host_resource(resource);
-                        let title_fills = texture.as_ref().is_some_and(crate::texture::title_written);
+                        let title_fills = texture.as_ref().is_some_and(crate::texture::title_written)
+                            && !crate::texture::host_wrote(resource as usize);
                         let first = match (&placed, &*view) {
                             (Some(_), View::Placed(_, _, desc)) => crate::resource::first_mip(desc),
                             _ => 0,
@@ -4442,7 +4488,7 @@ impl State {
             });
             // (`nothing`: the slot has nothing to bring up to date.)
             let at_once = |nothing: bool| {
-                if (late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
+                if (shows_other || late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
                     HEAP_TEXTURE_NOTHING[3].fetch_add(u64::from(nothing), Ordering::Relaxed);
                     shown(0, || {
                         let _ = host.mirror(index, handle, true);
@@ -4482,7 +4528,10 @@ impl State {
                 tells.tell(index, write, Told::Held(frame + most.min(8)));
                 continue;
             }
-            let title_fills = rest(6, || texture.as_ref().is_some_and(crate::texture::title_written));
+            let title_fills = rest(6, || {
+                texture.as_ref().is_some_and(crate::texture::title_written)
+                    && !crate::texture::host_wrote(resource as usize)
+            });
             if !title_fills {
                 at_once(true);
                 // a render target, a depth or unordered access texture: the host's own

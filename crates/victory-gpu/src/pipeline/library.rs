@@ -616,6 +616,26 @@ fn library() -> Option<&'static Library> {
         .as_ref()
 }
 
+/// Open the existing driver library while the title sets up its first lists.
+/// Workers use the same initializer if there is no thread or they arrive first.
+pub(super) fn start() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if DIR.get().is_none() {
+        return;
+    }
+    STARTED.get_or_init(|| {
+        if let Err(error) = std::thread::Builder::new()
+            .name("victory-pipeline-library".into())
+            .spawn(|| {
+                crate::cores::keep_off_the_frames_cores("victory-pipeline-library");
+                let _ = library();
+            })
+        {
+            tracing::debug!(%error, "pipeline workers will open the library on first use");
+        }
+    });
+}
+
 /// vkd3d-proton refuses a zero-length blob whose pointer is not null; a Rust
 /// empty slice's pointer never is.
 fn null_when_empty(bytes: &[u8]) -> *const std::ffi::c_void {
@@ -690,8 +710,7 @@ static OPENED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0)
 /// Whether this run's library was made from one an earlier run saved, which
 /// the host took (same adapter and driver): the pipelines earlier runs made
 /// load from it in milliseconds, those once slow to make too. False until
-/// the library is open (at the first pipeline a worker makes); it does not
-/// open it.
+/// the startup thread or a pipeline worker opens it.
 pub(crate) fn warm() -> bool {
     OPENED.load(Ordering::Relaxed) == 2
 }

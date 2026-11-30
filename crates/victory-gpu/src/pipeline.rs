@@ -1246,6 +1246,11 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
+#[cfg(windows)]
+pub(crate) fn start_pipeline_cache() {
+    library::start();
+}
+
 /// Saves the pipeline cache now if anything was added (at the end of a
 /// title's run: a library grown too large is rebuilt with the pipelines the
 /// run used, `library::finish`).

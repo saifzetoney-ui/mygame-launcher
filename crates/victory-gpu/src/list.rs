@@ -1617,7 +1617,7 @@ extern "system" fn copy_texture_region(
         });
         if over != 0 && crate::texture::title_written(&to) && !crate::texture::host_wrote(dst.resource as usize) {
             // One a list uploaded, or a draw sampled, holds the title's.
-            if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
+            if over == 2 && !list.used(dst.resource as usize) && !crate::texture::has_uploaded(dst.resource) {
                 if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);

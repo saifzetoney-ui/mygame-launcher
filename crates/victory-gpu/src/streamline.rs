@@ -937,6 +937,25 @@ pub fn adapter_name() -> Option<String> {
     default_adapter().map(|a| a.0)
 }
 
+/// Dedicated VRAM of the adapter selected by the launcher, without creating a device.
+pub fn adapter_dedicated_memory() -> Option<u64> {
+    let (adapter, _) = game_adapter()?;
+    // SAFETY: a plain DXGI query on the live adapter.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0).then_some(desc.DedicatedVideoMemory as u64)
+}
+
+/// Total usable physical RAM, independent of the registry's paging configuration.
+pub fn system_ram() -> Option<u64> {
+    crate::residency::memory_status().map(|status| status.ullTotalPhys)
+}
+
+/// Physical cores for startup worker limits. The caller can fall back to
+/// available logical processors when the topology query is unavailable.
+pub fn physical_cores() -> Option<usize> {
+    crate::cores::physical_count()
+}
+
 /// An NVIDIA RTX card's generation, read from its name, as the GeForce
 /// series of the same architecture (20 Turing, 30 Ampere, 40 Ada, 50
 /// Blackwell), and whether it is a workstation card. `None`: no RTX name.

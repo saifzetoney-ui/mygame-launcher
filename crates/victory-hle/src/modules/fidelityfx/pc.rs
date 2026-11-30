@@ -274,6 +274,7 @@ pub(super) fn dispatch(slot: *mut *mut c_void, desc: *mut Header) -> Option<u32>
     }
     // SAFETY: the checked descriptor type begins with DispatchUpscale.
     let mut desc = unsafe { desc.cast::<DispatchUpscale>().read() };
+    first_dispatch(&desc, &context.created);
     let up = upscale(&desc, &context.created, key);
     desc.list = null_mut();
     for resource in &mut desc.resources {

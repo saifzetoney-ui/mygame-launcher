@@ -68,6 +68,8 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    local_budget_cap: Option<u64>,
+    video_sampled_frame: std::sync::atomic::AtomicU64,
     /// 1-descriptor shader-visible fallback heaps bound when a command list
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
@@ -1314,7 +1316,7 @@ fn reset_error(part: &str, error: &windows::core::Error) -> String {
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 /// The most of the card's memory taken as this process's budget, in bytes, whatever the system
-/// gives (`VICTORY_VRAM_BUDGET_MB=<n>`, 2048 at least; not given: the system's budget). The
+/// gives (`VICTORY_VRAM_BUDGET_MB=<n>`, 2048 at least). The
 /// texture queue's line, the card copies of title buffers and what is kept for render targets
 /// are all sized from the budget, so a smaller one leaves the rest of the card to other
 /// programs, and keeps a card with little memory from being filled to the point where the
@@ -1325,8 +1327,31 @@ fn vram_budget_cap() -> Option<u64> {
         let mb = std::env::var("VICTORY_VRAM_BUDGET_MB").ok()?.trim().parse::<u64>().ok()?;
         let mb = mb.max(2048);
         tracing::info!(mb, "the card's memory: no more than this is taken as the budget (VICTORY_VRAM_BUDGET_MB)");
-        Some(mb << 20)
+        Some(mb.saturating_mul(1 << 20))
     })
+}
+
+fn dedicated_budget_cap(bytes: u64) -> Option<u64> {
+    const GIB: u64 = 1 << 30;
+    let share = bytes / 100 * 85;
+    match bytes {
+        0 => None,
+        n if n < 8 * GIB => Some(share),
+        n if n == 8 * GIB => Some(7 * GIB),
+        _ => Some(share),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cap_uses_the_adapters_physical_memory() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(dedicated_budget_cap(0), None);
+    assert_eq!(dedicated_budget_cap(8 * GIB), Some(7 * GIB));
+    for size in [4, 12, 16, 24] {
+        let bytes = size * GIB;
+        assert!(dedicated_budget_cap(bytes).unwrap().abs_diff(bytes * 85 / 100) < 85);
+    }
 }
 
 /// The host if it has been made (never makes it).
@@ -1569,6 +1594,18 @@ fn create() -> anyhow::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        let uma = device.CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE1,
+            (&raw mut architecture).cast(),
+            size_of_val(&architecture) as u32,
+        ).is_ok() && architecture.UMA.as_bool();
+        let dedicated = adapter.as_ref().and_then(|adapter| adapter.GetDesc2().ok())
+            .filter(|_| !uma)
+            .filter(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+            .and_then(|desc| dedicated_budget_cap(desc.DedicatedVideoMemory as u64));
+        let local_budget_cap = dedicated.into_iter().chain(vram_budget_cap()).min();
+        tracing::info!(?uma, cap_mib = local_budget_cap.map(|bytes| bytes >> 20), "local memory admission ceiling");
         let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
         let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
         tracing::info!("host D3D12 device ready");
@@ -1590,6 +1627,8 @@ fn create() -> anyhow::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(Presentation::default()),
             adapter,
+            local_budget_cap,
+            video_sampled_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             relay_copying: OnceLock::new(),
@@ -3241,9 +3280,10 @@ static UPLOAD_SPARE: [Mutex<Spare<Chunk>>; 2] = [const { Mutex::new(Spare::new()
 fn upload_pool_most() -> u64 {
     static MB: OnceLock<u64> = OnceLock::new();
     *MB.get_or_init(|| {
-        crate::residency::scaled_default(
+        crate::residency::tiered_default(
             std::env::var("VICTORY_UPLOAD_POOL_MB").ok().and_then(|v| v.trim().parse().ok()),
             128,
+            256,
             1024,
         )
     }) << 20
@@ -4343,6 +4383,38 @@ fn flagged_in_range(fetched: &[(usize, u32)], copy: usize, first: u32, pieces: u
         hi += 1;
     }
     &fetched[lo..hi]
+}
+
+/// Join adjacent transfers only when both GPU source and readback
+/// destination are contiguous. Landing still uses the original pieces.
+fn readback_runs<T: Copy>(
+    pieces: impl Iterator<Item = (T, usize, usize, u64)>,
+    same_copy: impl Fn(T, T) -> bool,
+) -> impl Iterator<Item = (T, usize, usize, u64)> {
+    let mut pieces = pieces.peekable();
+    std::iter::from_fn(move || {
+        let (copy, lo, mut hi, at) = pieces.next()?;
+        while let Some(&(next, from, to, dest)) = pieces.peek() {
+            if !same_copy(copy, next) || hi != from || at + (hi - lo) as u64 != dest {
+                break;
+            }
+            hi = to;
+            let _ = pieces.next();
+        }
+        Some((copy, lo, hi, at))
+    })
+}
+
+#[cfg(feature = "diagnostics")]
+static READBACK_RUNS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+#[test]
+fn readback_runs_preserve_gaps_copy_identity_and_destination_order() {
+    let pieces = [(1, 0, 16, 0), (1, 16, 32, 16), (1, 40, 48, 32), (1, 48, 56, 48), (2, 56, 64, 56)];
+    let runs: Vec<_> = readback_runs(pieces.into_iter(), |a, b| a == b).collect();
+    assert_eq!(runs, [(1, 0, 32, 0), (1, 40, 48, 32), (1, 48, 56, 48), (2, 56, 64, 56)]);
 }
 
 #[cfg(test)]
@@ -7832,12 +7904,13 @@ impl Host {
                 .collect();
         }
         land::spent(land::stat::GATHER, gathering);
-        if fetch.is_none() {
+        // No transfer has asked for a readback list, fence or event yet.
+        if fetch.is_none() && !pieces.is_empty() {
             *fetch = self.make_relay_fetch();
         }
         // On the copy queue a later flight may be at a piece while it is
         // fetched: the pieces come down whole, to be hashed.
-        let check = (torn::on() && fetch.as_ref().is_some_and(|f| f.queue.is_some()))
+        let check = (!pieces.is_empty() && torn::on() && fetch.as_ref().is_some_and(|f| f.queue.is_some()))
             .then(|| torn::Check::new(plans.iter().map(|p| p.0), differs.unwrap_or_default(), &mut pieces));
         if let Some(check) = &check {
             total = check.total;
@@ -7859,9 +7932,10 @@ impl Host {
         if pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
-            let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
-                true => behind,
-                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+            let after = match fetch.as_ref() {
+                None => behind,
+                Some(f) if f.queue.is_some() => behind,
+                Some(_) => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
             };
             crate::shadow::relay_fetched(after);
             return;
@@ -7910,8 +7984,19 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                let copies = check.as_ref().map_or(&pieces, |c| &c.copies);
+                let transfers = copies.iter().map(|(shadow, lo, hi, at)| (shadow.as_ref(), *lo, *hi, *at));
+                #[cfg(feature = "diagnostics")]
+                let mut count = 0;
+                for (shadow, lo, hi, at) in readback_runs(transfers, |a, b| std::ptr::eq(a, b)) {
+                    list.CopyBufferRegion(&buffer, at, &shadow.buffer, lo as u64, (hi - lo) as u64);
+                    #[cfg(feature = "diagnostics")]
+                    { count += 1; }
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    READBACK_RUNS[0].fetch_add(copies.len() as u64, Ordering::Relaxed);
+                    READBACK_RUNS[1].fetch_add(count, Ordering::Relaxed);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -11770,6 +11855,9 @@ fn next_epoch() -> u64 {
 /// A table by a copy's address.
 pub(crate) type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::BuildHasherDefault<AddressHash>>;
 
+/// A table by a key made of our own addresses ([`AddressHash`]).
+pub(crate) type ByCopyKeyed<K, T> = std::collections::HashMap<K, T, std::hash::BuildHasherDefault<AddressHash>>;
+
 /// A hash for addresses of ours: the bits that tell them apart, spread. The
 /// tables it serves are asked 40,000 times a frame, and hold no one's keys
 /// but our own.
@@ -12015,6 +12103,11 @@ fn split_line(frames: f64) {
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
+    let [rebuilt, reused] = crate::draw::HEAP_SPANS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    let [pieces, commands] = READBACK_RUNS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if rebuilt + reused + pieces != 0 {
+        tracing::info!(rebuilt, reused, pieces, commands, "bindless buffer span tables and GPU readback commands since the last frame report");
+    }
     if e[0] > 0.0 {
         tracing::info!(
             "asked early by a thread of its own per frame: {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY)",
@@ -12163,6 +12256,8 @@ struct Batch {
     ahead: ByCopy<(usize, usize)>,
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
     ahead_snap: Vec<(usize, usize)>,
+    /// Parallel selection flags for large refreshes, reused across flushes.
+    sift_keep: Vec<std::sync::atomic::AtomicBool>,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -12232,32 +12327,27 @@ fn front_sift() -> bool {
 /// Lock-free scoped-parallel sift over `spans` using a pre-snapshotted
 /// `ahead_snap` (zero `JOURNAL` lock acquisitions across all worker threads).
 fn sift_spans_with(
-    spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     ahead_snap: &[(usize, usize)],
-) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    keep: &mut Vec<std::sync::atomic::AtomicBool>,
+) {
     use std::sync::atomic::AtomicBool;
     const CHUNK: usize = 32;
-    let keep: Vec<AtomicBool> = (0..spans.len()).map(|_| AtomicBool::new(false)).collect();
+    let total = spans.len();
+    keep.resize_with(total, || AtomicBool::new(false));
     crate::shadow::wide_each_scoped(spans.len(), CHUNK, &|lo, hi| {
         for i in lo..hi {
             let (shadow, from, to) = &spans[i];
-            if !shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
-                keep[i].store(true, Ordering::Relaxed);
-            }
+            keep[i].store(!shadow.nothing_new_with(ahead_snap, *from, *to - *from), Ordering::Relaxed);
         }
     });
-    let total = spans.len();
-    let mut left = Vec::with_capacity(total / 4);
-    for (span, k) in spans.into_iter().zip(keep) {
-        if k.into_inner() {
-            left.push(span);
-        }
-    }
-    let skipped = (total - left.len()) as u64;
+    // All workers joined. Compact in order without rebuilding the vector.
+    let mut flags = keep.iter_mut();
+    spans.retain(|_| flags.next().is_some_and(|flag| *flag.get_mut()));
+    let skipped = (total - spans.len()) as u64;
     if skipped != 0 {
         FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
     }
-    left
 }
 
 /// Start the largest texture first in this CPU worker batch, leaving every
@@ -12722,7 +12812,7 @@ impl Batch {
         const FEW: usize = 256;
         if front_sift() && !batch && spans.len() > FEW {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-            spans = sift_spans_with(spans, &self.ahead_snap);
+            sift_spans_with(&mut spans, &self.ahead_snap, &mut self.sift_keep);
         } else {
             let all = spans.len();
             if batch {
@@ -12926,7 +13016,7 @@ impl Batch {
         if sifted {
             let started = std::time::Instant::now();
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-            self.refreshes = sift_spans_with(std::mem::take(&mut self.refreshes), &self.ahead_snap);
+            sift_spans_with(&mut self.refreshes, &self.ahead_snap, &mut self.sift_keep);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if many {
@@ -13700,6 +13790,27 @@ pub const BUFFERS: u32 = 8;
 struct Presentation {
     presenter: Option<Presenter>,
     retry: SwapChainRetry,
+}
+
+/// A present moves at most the scene, its overlay and the back buffer.
+struct PresentBarriers {
+    barriers: [D3D12_RESOURCE_BARRIER; 3],
+    len: usize,
+}
+
+impl PresentBarriers {
+    fn new() -> Self {
+        Self { barriers: std::array::from_fn(|_| D3D12_RESOURCE_BARRIER::default()), len: 0 }
+    }
+
+    fn push(&mut self, barrier: D3D12_RESOURCE_BARRIER) {
+        self.barriers[self.len] = barrier;
+        self.len += 1;
+    }
+
+    fn as_slice(&self) -> &[D3D12_RESOURCE_BARRIER] {
+        &self.barriers[..self.len]
+    }
 }
 
 #[derive(Default)]
@@ -14590,6 +14701,9 @@ impl Host {
     ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
+        if self.video_sampled_frame.load(Ordering::Relaxed) != crate::frame::current() {
+            let _ = self.video_memory();
+        }
         let base_view = crate::compose::view(&desc);
         let over = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.
@@ -14794,7 +14908,7 @@ impl Host {
                     copy.keep(over);
                 }
                 if let Some(composer) = p.composer.as_mut() {
-                    let mut pre = Vec::with_capacity(3);
+                    let mut pre = PresentBarriers::new();
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
@@ -14804,7 +14918,7 @@ impl Host {
                         pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
-                    crate::barstat::rb(list, &pre);
+                    crate::barstat::rb(list, pre.as_slice());
                     if let Err(err) = composer.record(
                         self,
                         compose_slot,
@@ -14834,7 +14948,7 @@ impl Host {
                             "display output: compositing the planes (an overlay, or part of a plane or a place on the screen)"
                         );
                     }
-                    let mut post = Vec::with_capacity(3);
+                    let mut post = PresentBarriers::new();
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                     }
@@ -14848,18 +14962,18 @@ impl Host {
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     ));
-                    crate::barstat::rb(list, &post);
+                    crate::barstat::rb(list, post.as_slice());
                     true
                 } else {
                     false
                 }
             } else if let (Some(view), Some(composer)) = (single, p.single.as_mut()) {
-                let mut pre = Vec::with_capacity(2);
+                let mut pre = PresentBarriers::new();
                 if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                     pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                 }
                 pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
-                list.ResourceBarrier(&pre);
+                list.ResourceBarrier(pre.as_slice());
                 if let Err(err) = composer.record(
                     self,
                     slot.map_or(0, |i| i + 1),
@@ -14873,18 +14987,18 @@ impl Host {
                     tracing::warn!(%err, format = desc.Format.0, "could not record the single-plane draw; frame not shown");
                     return None;
                 }
-                let mut post = Vec::with_capacity(2);
+                let mut post = PresentBarriers::new();
                 if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                     post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                 }
                 post.push(transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST));
-                list.ResourceBarrier(&post);
+                list.ResourceBarrier(post.as_slice());
                 true
             } else {
                 false
             };
             if !composed {
-                let mut pre = Vec::with_capacity(2);
+                let mut pre = PresentBarriers::new();
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
                     pre.push(transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
                 }
@@ -14893,7 +15007,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_PRESENT,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ));
-                crate::barstat::rb(list, &pre);
+                crate::barstat::rb(list, pre.as_slice());
                 list.CopyResource(&back, texture);
             }
             // (`read_now`: asked once per frame; a `now` file landing between two asks
@@ -14969,7 +15083,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_PRESENT,
                 )]);
             } else {
-                let mut post = Vec::with_capacity(2);
+                let mut post = PresentBarriers::new();
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
                     post.push(transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state));
                 }
@@ -14978,7 +15092,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_PRESENT,
                 ));
-                crate::barstat::rb(list, &post);
+                crate::barstat::rb(list, post.as_slice());
             }
             // Sampled-slot bitmask readback + GPU clear (once every SWEEP_EVERY frames).
             let sampled_copied = crate::sampled::on_present(self, list, frame);
@@ -15718,6 +15832,7 @@ impl Host {
 
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let adapter = self.adapter.as_ref()?;
+        let frame = crate::frame::current();
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: plain queries that fill our structures.
@@ -15729,6 +15844,7 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        self.video_sampled_frame.store(frame, Ordering::Relaxed);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -15750,7 +15866,7 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
-        let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        let budget = self.local_budget_cap.map_or(own.Budget, |cap| own.Budget.min(cap));
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 

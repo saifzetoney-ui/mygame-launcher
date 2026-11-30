@@ -285,15 +285,28 @@ pub(crate) fn small_host_ram() -> bool {
     *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB))
 }
 
-/// The default of a switch whose size follows [`small_host_ram`]: the value
-/// read decides when given, else the small host's value or the large one's.
-pub(crate) fn scaled_default(found: Option<u64>, small: u64, large: u64) -> u64 {
-    scaled_default_with(small_host_ram(), found, small, large)
+/// Three-tier size selection: explicit env override wins, else `< 24 GiB`
+/// takes `small`, `24..=32 GiB` (`limited_host_ram`) takes `medium`, and
+/// `> 32 GiB` takes `large`.
+pub(crate) fn tiered_default(found: Option<u64>, small: u64, medium: u64, large: u64) -> u64 {
+    tiered_default_with(small_host_ram(), limited_host_ram(), found, small, medium, large)
 }
 
-/// [`scaled_default`] with the host size a parameter, so a test can replay it.
-fn scaled_default_with(small_ram: bool, found: Option<u64>, small: u64, large: u64) -> u64 {
-    found.unwrap_or(if small_ram { small } else { large })
+fn tiered_default_with(
+    small_ram: bool,
+    limited_ram: bool,
+    found: Option<u64>,
+    small: u64,
+    medium: u64,
+    large: u64,
+) -> u64 {
+    found.unwrap_or(if small_ram {
+        small
+    } else if limited_ram {
+        medium
+    } else {
+        large
+    })
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
@@ -479,11 +492,12 @@ mod tests {
     #[test]
     fn a_scaled_default_takes_the_switch_and_falls_back_by_host_size() {
         // An explicit value decides on any host, 0 included.
-        assert_eq!(scaled_default_with(true, Some(0), 128, 1024), 0);
-        assert_eq!(scaled_default_with(false, Some(7), 128, 1024), 7);
-        // Unset: the small host's value under 24 GiB of RAM, the large one's on
-        // bigger machines.
-        assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
-        assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
+        assert_eq!(tiered_default_with(true, true, Some(0), 128, 256, 1024), 0);
+        assert_eq!(tiered_default_with(false, false, Some(7), 128, 256, 1024), 7);
+        assert_eq!(tiered_default_with(false, true, Some(512), 128, 256, 1024), 512);
+        // Unset: < 24 GiB gets small, 24..=32 GiB gets medium, > 32 GiB gets large.
+        assert_eq!(tiered_default_with(true, true, None, 128, 256, 1024), 128);
+        assert_eq!(tiered_default_with(false, true, None, 128, 256, 1024), 256);
+        assert_eq!(tiered_default_with(false, false, None, 128, 256, 1024), 1024);
     }
 }

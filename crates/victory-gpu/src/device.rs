@@ -177,7 +177,12 @@ pub extern "system" fn create(
     if newer {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    object::answer(object::DEVICE, iid, Some(device()), out)
+    let answer = object::answer(object::DEVICE, iid, Some(device()), out);
+    #[cfg(windows)]
+    if answer == S_OK {
+        crate::pipeline::start_pipeline_cache();
+    }
+    answer
 }
 
 /// `d3d12_xs!D3D12CreateDevice(adapter, minimum feature level, iid, out)`:

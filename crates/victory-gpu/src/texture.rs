@@ -255,12 +255,15 @@ fn partial_due(at: Option<u64>, frame: u64, written: bool) -> bool {
     at.is_none_or(|at| if written { frame != at } else { frame >= at + PARTIAL_EVERY })
 }
 
+fn partial_written_for(env: Option<&std::ffi::OsStr>) -> bool {
+    env.is_none_or(|v| v != "0")
+}
+
 /// Whether a write the guards see makes a partly mapped texture read again
-/// the next frame (`VICTORY_PARTIAL_WRITTEN=1`; off by default: every 30th
-/// frame only, as before).
+/// the next frame (`VICTORY_PARTIAL_WRITTEN=0`: every 30th frame only).
 fn partial_written() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PARTIAL_WRITTEN").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| partial_written_for(std::env::var_os("VICTORY_PARTIAL_WRITTEN").as_deref()))
 }
 
 /// Whether a guarded texture whose memory the hash found changed although
@@ -2332,14 +2335,15 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                if read.iter().all(|&b| b == 0) {
+                    last.asked = 0;
+                    return false;
+                }
                 let hash = digest(read);
                 if last.hash == Some(hash) {
                     return false;
                 }
                 last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
-                    return false;
-                }
                 self.detile(read);
                 true
             });
@@ -2459,7 +2463,7 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as u64;
         let mut there = 0;
-        let got = with_read(size, |read| {
+        let (got, any_nonzero) = with_read(size, |read| {
             let mut got = 0;
             for _ in 0..4 {
                 got = crate::host::read_there(self.memory, read) as u64;
@@ -2469,15 +2473,16 @@ impl Staging {
                 }
                 crate::watch::change_over();
             }
-            if got != 0 {
+            let any_nonzero = got != 0 && !read.iter().all(|&b| b == 0);
+            if any_nonzero {
                 last.hash = Some(digest(read));
                 self.detile(read);
             }
-            got
+            (got, any_nonzero)
         });
         last.partial = Some(crate::frame::current());
         UNLOCKED[2].fetch_add(1, Relaxed);
-        if got < there.max(self.expected.load(Relaxed)) {
+        if !any_nonzero || got < there.max(self.expected.load(Relaxed)) {
             UNLOCKED[3].fetch_add(1, Relaxed);
             last.asked = 0;
             crate::descriptor::host::read_short(start);
@@ -2723,6 +2728,15 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
 pub(crate) fn is_staged(resource: This) -> bool {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
+}
+
+/// Whether `resource` has a staging buffer whose contents have actually been
+/// uploaded to the host texture at least once.
+pub(crate) fn has_uploaded(resource: This) -> bool {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()
+        .and_then(|map| map.get(&(resource as usize)))
+        .is_some_and(|s| s.uploaded.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,
@@ -3685,7 +3699,7 @@ mod allocation_costs {
 
 #[cfg(test)]
 mod partial_tests {
-    use super::partial_due;
+    use super::{partial_due, partial_written_for};
 
     /// A partly mapped texture read with the bytes its pages held before
     /// its texels landed is read again the frame after the guards see the
@@ -3699,6 +3713,14 @@ mod partial_tests {
         assert!(!partial_due(Some(100), 101, false));
         assert!(!partial_due(Some(100), 129, false));
         assert!(partial_due(Some(100), 130, false));
+    }
+
+    #[test]
+    fn partial_written_defaults_on_unless_disabled() {
+        use std::ffi::OsStr;
+        assert!(partial_written_for(None));
+        assert!(partial_written_for(Some(OsStr::new("1"))));
+        assert!(!partial_written_for(Some(OsStr::new("0"))));
     }
 }
 

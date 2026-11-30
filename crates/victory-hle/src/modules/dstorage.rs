@@ -2178,7 +2178,8 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = Scratch::zeroed(request.intermediate_size as usize);
+        // Only the initialized bytes reported by inflate reach BCPack.
+        let mut packed = Scratch::for_overwrite(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Held::Scratch(packed)
@@ -2296,7 +2297,8 @@ fn read_source(request: &Request) -> Result<Held, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Held::Borrowed(bytes));
     }
-    let mut bytes = Scratch::zeroed(size);
+    // read_into succeeds only after it filled the entire requested range.
+    let mut bytes = Scratch::for_overwrite(size);
     read_into(request, &mut bytes)?;
     Ok(Held::Scratch(bytes))
 }
@@ -2322,9 +2324,10 @@ impl std::ops::Deref for Held {
 /// write to scattered pages were each `vec![0; size]`: a new allocation of
 /// the size of the read, which for megabytes Windows takes as fresh pages and
 /// gives back at the end, so that every request faulted in all its pages
-/// again. A buffer kept is already in the working set. It is zeroed again
-/// before it is used, as `vec![0; size]` was, so what a request sees is the
-/// same. Per thread, at most `SPARE_COUNT` buffers of at most `SPARE_MAX`
+/// again. A buffer kept is already in the working set. Callers that consume
+/// the whole buffer get zero-initialized bytes; full reads and decoders that
+/// expose only their written prefix reuse initialized data without clearing
+/// it. Per thread, at most `SPARE_COUNT` buffers of at most `SPARE_MAX`
 /// bytes; larger reads allocate as before and keep nothing (the budget is below).
 struct Scratch {
     bytes: Vec<u8>,
@@ -2409,6 +2412,15 @@ fn buffers_on() -> bool {
 impl Scratch {
     /// `len` zero bytes.
     fn zeroed(len: usize) -> Scratch {
+        Self::take(len, true)
+    }
+
+    /// `len` initialized bytes, to be overwritten before they are read.
+    fn for_overwrite(len: usize) -> Scratch {
+        Self::take(len, false)
+    }
+
+    fn take(len: usize, clear: bool) -> Scratch {
         if !buffers_on() || len > SPARE_MAX {
             return Scratch { bytes: vec![0; len], keep: false };
         }
@@ -2420,13 +2432,13 @@ impl Scratch {
         if let Some(bytes) = &spare {
             scratch_left(&KEPT, bytes.capacity() as u64);
         }
-        let mut bytes = if let Some(mut bytes) = spare {
-            bytes.clear();
-            bytes
-        } else {
+        let mut bytes = spare.unwrap_or_else(|| {
             // Room for the next larger request too.
             Vec::with_capacity(len.next_power_of_two().clamp(64 << 10, SPARE_MAX))
-        };
+        });
+        if clear {
+            bytes.clear();
+        }
         bytes.resize(len, 0);
         Scratch { bytes, keep: true }
     }
@@ -3916,6 +3928,24 @@ mod tests {
         })
         .join()
         .expect("the worker");
+    }
+
+    #[test]
+    fn a_buffer_for_overwrite_keeps_the_initialized_prefix() {
+        std::thread::spawn(|| {
+            let mut first = Scratch::zeroed(32);
+            first.fill(0x5a);
+            let address = first.as_ptr();
+            drop(first);
+
+            let mut second = Scratch::for_overwrite(48);
+            assert_eq!(second.as_ptr(), address);
+            assert_eq!(&second[..32], &[0x5a; 32]);
+            assert_eq!(&second[32..], &[0; 16]);
+            second.fill(0xbb);
+            drop(second);
+            assert_eq!(&*Scratch::zeroed(48), &[0; 48]);
+        }).join().unwrap();
     }
 
     /// A worker keeps three spare buffers at most; the rest are let go at the

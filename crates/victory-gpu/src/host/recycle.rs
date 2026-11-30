@@ -37,6 +37,22 @@ const MOST: u64 = 1 << 30;
 /// Unheld this long: let go.
 const IDLE_MS: u64 = 30_000;
 
+fn most() -> u64 {
+    if crate::residency::limited_host_ram() {
+        256 << 20
+    } else {
+        MOST
+    }
+}
+
+fn idle_ms() -> u64 {
+    if crate::residency::limited_host_ram() {
+        10_000
+    } else {
+        IDLE_MS
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     /// [`super::Host::shared_buffer`]: system memory, CPU mapped.
@@ -89,7 +105,7 @@ pub(crate) fn take(kind: Kind, class: u64) -> Option<(ID3D12Resource, *mut u8)> 
         }
         if k.unheld_since == 0 {
             k.unheld_since = now;
-        } else if now - k.unheld_since >= IDLE_MS {
+        } else if now - k.unheld_since >= idle_ms() {
             let k = pool.kept.swap_remove(i);
             gone += k.class;
             COUNTS[kind as usize][3].fetch_add(1, Relaxed);
@@ -113,8 +129,12 @@ pub(crate) fn take(kind: Kind, class: u64) -> Option<(ID3D12Resource, *mut u8)> 
 
 /// A buffer just made of `class` bytes: kept, if there is room.
 pub(crate) fn keep(kind: Kind, class: u64, buffer: &ID3D12Resource, data: *mut u8) {
+    if crate::residency::critical_commit() {
+        COUNTS[kind as usize][2].fetch_add(1, Relaxed);
+        return;
+    }
     let mut pool = POOLS[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
-    if pool.bytes + class > MOST {
+    if pool.bytes + class > most() {
         COUNTS[kind as usize][2].fetch_add(1, Relaxed);
         return;
     }

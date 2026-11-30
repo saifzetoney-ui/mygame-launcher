@@ -347,6 +347,18 @@ fn resolve_card_limits(
     (min_bytes, max_bytes)
 }
 
+/// The play profile keeps its small-copy fast path on larger cards. On a
+/// constrained adapter, use the budget-derived cutoff to keep descriptor
+/// and copy bookkeeping from spending the limited allowance on tiny buffers.
+fn card_minimum_with_kib(minimum: u64, budget: Option<u64>, value: Option<&str>) -> u64 {
+    match value.map(str::trim) {
+        Some("auto") if budget.is_some_and(|bytes| bytes > 12u64 << 30) => 64 << 10,
+        Some(value) => value.parse::<u64>().ok().filter(|&kib| kib > 0)
+            .map_or(minimum, |kib| kib.saturating_mul(1 << 10)),
+        None => minimum,
+    }
+}
+
 /// The smallest title buffer whose copy goes to the card's memory, and the
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
@@ -369,11 +381,9 @@ fn card_limits() -> (u64, u64) {
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
         // in the PC's memory every load, store and atomic a shader does on
         // them crosses the bus.
-        if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
-            && kib > 0
-        {
-            min_bytes = kib << 10;
-        }
+        min_bytes = card_minimum_with_kib(
+            min_bytes, vram_budget, std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().as_deref(),
+        );
         if card_all() {
             min_bytes = 0;
         }
@@ -446,8 +456,11 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies in the card's memory, each with the title range it holds
+/// (`[start, end)`, fixed for its life), so that [`send_copied`] upgrades
+/// only those a copy lands in: it took all some 3,900 of them, for every
+/// title buffer copy done on the CPU (stack samples, 2026-11-30).
+static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
 
 /// The copies in the card's memory whose `touched` was set since
 /// [`card_dirty`] last took them (a copy may be on it twice). Before, each
@@ -464,10 +477,11 @@ fn carded(shadow: &Arc<Shadow>) {
         return;
     };
     let _ = card.me.set(Arc::downgrade(shadow));
+    let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.push(Arc::downgrade(shadow));
+    carded.push((start, end, Arc::downgrade(shadow)));
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
-        carded.retain(|weak| weak.strong_count() > 0);
+        carded.retain(|(_, _, weak)| weak.strong_count() > 0);
         KEPT.store(carded.len(), Ordering::Relaxed);
     }
 }
@@ -491,7 +505,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, _, w)| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + ARENA_CARD_BYTES.load(Ordering::Relaxed)
@@ -1172,7 +1186,15 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    let end = dst + len;
+    let overlapping: Vec<Arc<Shadow>> = CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|&&(start, stop, _)| start < end && stop > dst)
+        .filter_map(|(_, _, weak)| weak.upgrade())
+        .collect();
+    for shadow in overlapping {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -1213,7 +1235,7 @@ pub(crate) fn windows_by_use() -> [u64; 10] {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, weak)| weak.upgrade()).collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -1632,8 +1654,19 @@ pub(crate) fn relay_fetched(number: u64) {
 /// of the first flight's copy-back removed it while the second was still
 /// writing: the next refresh would have put title bytes over what the
 /// second flight's shaders were writing.
+///
+/// Keyed by our own address ranges, so hashed with [`crate::host::AddressHash`]
+/// as the other per-submission tables are: the default SipHash showed in
+/// stack samples of the submitting thread (2026-11-30).
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(crate::host::ByCopyKeyed<(usize, usize), (u32, u64)>);
+
+thread_local! {
+    /// [`Shadow::copy_stale`]'s pages written again and pages to stamp,
+    /// kept between its calls on this thread.
+    static COPY_STALE_SCRATCH: std::cell::RefCell<(Vec<(usize, u64)>, Vec<usize>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -6504,12 +6537,18 @@ impl Shadow {
         // since, is as it was.
         let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
-        // Pages taken before and written since: in the order of their runs.
-        let mut again_at: Vec<(usize, u64)> = Vec::new();
-        // Whole pages whose copied epoch becomes `now` once `take_all` finishes:
+        // The two lists below are kept per thread between refreshes: some
+        // 1,300 refreshes a frame each grew fresh ones, and the heap's
+        // allocator showed in stack samples of the submitting thread
+        // (2026-11-30). Taken out and put back, so a nested call only
+        // allocates.
+        let (mut again_at, mut stamp) = COPY_STALE_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        again_at.clear();
+        stamp.clear();
+        // again_at: pages taken before and written since, in the order of their runs.
+        // stamp: whole pages whose copied epoch becomes `now` once `take_all` finishes:
         // lock-free `nothing_new_with` / `nothing_new_single` readers load `copied`
         // without `copy_lock`, so stamps must be published only after their bytes land.
-        let mut stamp: Vec<usize> = Vec::new();
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -6550,9 +6589,16 @@ impl Shadow {
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
-        for i in stamp {
+        for &i in &stamp {
             self.copied[i].store(now, Ordering::Release);
         }
+        COPY_STALE_SCRATCH.with(|s| {
+            let mut s = s.borrow_mut();
+            // Kept only while small: one huge refresh should not pin its lists.
+            if again_at.capacity() <= 4096 && stamp.capacity() <= 4096 {
+                *s = (again_at, stamp);
+            }
+        });
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
@@ -9345,6 +9391,18 @@ mod window_tests {
         // take the allowance first: measured faster there (CPU search 377 MB to 14.7 MB a frame).
         assert_eq!(default_min, 512 << 10);
         assert_eq!(run(default_min), (1294, false, 1294 * MIB));
+    }
+
+    #[test]
+    fn play_auto_minimum_preserves_the_small_budget_cutoff() {
+        const GIB: u64 = 1 << 30;
+        for (budget, expected) in [(Some(8 * GIB), 512 << 10), (Some(12 * GIB), 512 << 10),
+            (Some(14 * GIB), 64 << 10), (None, 16 << 20)] {
+            let (minimum, _) = resolve_card_limits(budget, None, None);
+            assert_eq!(super::card_minimum_with_kib(minimum, budget, Some("auto")), expected);
+            assert_eq!(super::card_minimum_with_kib(minimum, budget, Some("128")), 128 << 10);
+            assert_eq!(super::card_minimum_with_kib(minimum, budget, Some("invalid")), minimum);
+        }
     }
 
     #[test]

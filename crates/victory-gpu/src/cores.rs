@@ -3,6 +3,36 @@
 //! (`VICTORY_CACHE_CORES`). `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
 
+pub(crate) fn physical_count() -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationProcessorCore,
+    };
+    let mut bytes = 0u32;
+    // SAFETY: size query with no output buffer.
+    unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut bytes) };
+    if bytes == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8)];
+    // SAFETY: the aligned buffer is large enough for the reported byte count.
+    if unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, buffer.as_mut_ptr().cast(), &mut bytes) } == 0 {
+        return None;
+    }
+    // SAFETY: the call filled at most the requested bytes of the initialised buffer.
+    let mut records = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes as usize) };
+    let mut count = 0;
+    // Every record begins with the 32-bit relationship followed by its byte size.
+    while let Some(header) = records.get(..8) {
+        let size = u32::from_ne_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        if size < header.len() {
+            return None;
+        }
+        records = records.get(size..)?;
+        count += 1;
+    }
+    (records.is_empty() && count > 0).then_some(count)
+}
+
 /// The system's processor sets of group 0: each one's id, its efficiency
 /// class (higher is faster), its logical processor and its physical core index.
 fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {

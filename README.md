@@ -1,3 +1,27 @@
+# MyGame Launcher
+
+Windows desktop launcher and a custom VIctory runtime based on [VIctory-MA](https://github.com/MahanYTT/VIctory-MA). The launcher sets up compatible runtimes and runs a local copy of the game you supply. Game downloads, game assets, and vendor SDKs are separate.
+
+## Get started
+
+1. Download the launcher and runtime from [Releases](https://github.com/saifzetoney-ui/mygame-launcher/releases), or build them from source.
+2. In the launcher, set **Package root** to a folder outside this checkout and put the custom `victory.exe` in its `VIctory-MA` subfolder.
+3. Set **Game executable** to `game_scarlett_master.exe` from your own compatible Xbox Series game files. Choose **Custom VIctory** and press **Play**.
+4. Use **Downloads & Runtime Setup** for optional runtime and SDK setup. The downloadable `cool_fox` builds there come from its own GitHub Releases.
+
+```powershell
+cargo build --release --locked -p victory
+cd launcher
+npm ci
+npm run dist
+```
+
+The custom runtime is built to `target/release/victory.exe`. The launcher installers are built to `launcher/release`. The launcher starts without a key. Developers can run `npm run init-keys` in the launcher directory if they want to test optional activation with their own keys.
+
+The runtime keeps its original GPL-3.0-or-later license and contributor history. The original VIctory-MA documentation follows.
+
+---
+
 <div align="center">
 
 # VIctory-MA

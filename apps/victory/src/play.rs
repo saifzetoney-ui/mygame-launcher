@@ -50,6 +50,8 @@ const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
 
+mod hardware;
+
 /// The settings the title is started with (`scripts\play-foxhound.ps1` has
 /// the same, with what each is for).
 const SETTINGS: &[(&str, &str)] = &[
@@ -65,11 +67,13 @@ const SETTINGS: &[(&str, &str)] = &[
     // Not VICTORY_CARD_AWAKE (a compute job kept running between the submissions): measured in
     // the game it was slower, 17.4 frames a second against 19.0 on an RTX 4070 Ti SUPER, and it
     // held a menu back (#771). `--set VICTORY_CARD_AWAKE=1` turns it on.
-    ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "auto"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
-    ("VICTORY_SHOW_AFTER", "1"),
+    // `VICTORY_SHOW_NEW_LATER=1` fences pooled allocations by exact submission
+    // instead of forcing newly allocated textures to neutral gray for 1s.
+    ("VICTORY_SHOW_AFTER", "0"),
     ("VICTORY_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
@@ -85,7 +89,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // Textures
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
-    ("VICTORY_TEXTURE_NO_WAIT", "1"),
+    ("VICTORY_TEXTURE_NO_WAIT", "0"),
     ("VICTORY_TEXTURE_CATCHUP", "1"),
     ("VICTORY_TEXTURE_STAGE_MS", "24"),
     // Off again (2026-11-28) while foliage flickers in play: was "auto".
@@ -109,11 +113,15 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
-    ("VICTORY_AMBIENT_AIR", "1"),
+    ("VICTORY_AMBIENT_AIR", "1.5"),
+    ("VICTORY_AMBIENT_CHROMA_SCRUB", "1"),
+    ("VICTORY_SHADOW_LIFT", "0.06"),
     // (VICTORY_AMBIENT_SPECULAR off: its stand-in reflections took garbage colours, whole
     // vehicles green or purple, 2026-11-28; F1 REFLECTION ESTIMATE turns it on)
     // Rays miss every node while the structure builder is off (no garbage
-    // light from unbuilt structures: purple/magenta plants)
+    // light from unbuilt structures: purple/magenta plants); keep screen-probe
+    // and vbuffer ray passes running so probe tiles stay clean instead of
+    // leaving rectangular dark blocks.
     ("VICTORY_BVH_MISS", "1"),
     // NaN and infinity in written colours become 0 (no black blobs spread
     // by blur and the temporal upscaler)
@@ -125,9 +133,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
-    // Memory stack (skornuta): texture slots left unused are given back, old command allocators
-    // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
+    // Evict cold table-bound textures only under high VRAM pressure (`88%` -> `80%`)
+    // while keeping bindless sampled foliage slots resident (`VICTORY_SAMPLED_EVICT=0`)
+    // so new scene textures do not stall at `held back for room`.
     ("VICTORY_SLOT_EVICT", "1"),
+    ("VICTORY_SLOT_EVICT_PERCENT", "88"),
+    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "80"),
     ("VICTORY_SAMPLED_MARKS", "1"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),
@@ -531,7 +542,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_FPS", &fps.to_string());
     if !dlss_on {
         let mut off = Vec::new();
-        if fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
+        if !pc_fsr && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
             off.push("FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)");
         }
         if series_s && s_res != "720" {
@@ -1253,7 +1264,14 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
 
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
-    let menu_file = home.join("victory-settings.txt");
+    // Read and write the same profile, including after a menu restart.
+    let menu_name = o.more.iter().rev()
+        .filter_map(|switch| switch.split_once('='))
+        .find(|(name, _)| name.trim() == "VICTORY_MENU_FILE")
+        .map(|(_, path)| path.trim())
+        .filter(|path| !path.is_empty())
+        .unwrap_or("victory-settings.txt");
+    let menu_file = home.join(menu_name);
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
@@ -1263,6 +1281,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    hardware::apply(&home, &mut s);
     let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
@@ -1715,9 +1734,13 @@ mod tests {
         let said = note(&o, "", None).unwrap();
         assert!(said.contains("FRAME GEN OFF") && said.contains("SERIES S PICTURE"), "{said}");
         assert_eq!(note(&o, "", Some(Path::new("x"))), None);
-        // DLSS off chosen, at the game's own 720: only frame generation is lost
+        // dlss off chosen, at the game's own 720: only frame generation is lost
         let said = note(&o, "VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n", Some(Path::new("x"))).unwrap();
         assert!(said.contains("FRAME GEN OFF") && !said.contains("SERIES S PICTURE"), "{said}");
+        // PC FSR 4 frame generation does not need Streamline/DLSS: never claim frame gen is off for want of DLSS
+        o.fg_type = "fsr4".to_owned();
+        o.dlss = "quality".to_owned();
+        assert_eq!(note(&o, "", None), None);
     }
 
     #[test]

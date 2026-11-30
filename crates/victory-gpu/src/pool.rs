@@ -80,10 +80,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-/// Caps empty texture blocks by the DXGI budget only with VICTORY_SPARE_SCALE=1.
+/// Caps empty texture blocks by the DXGI budget (`VICTORY_SPARE_SCALE=1` on,
+/// `0` off; defaults on for `<= 32 GiB` hosts so empty spares do not inflate commit).
 fn spare_scale() -> bool {
     static SCALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SCALE.get_or_init(|| std::env::var_os("VICTORY_SPARE_SCALE").is_some_and(|v| v == "1"))
+    *SCALE.get_or_init(|| match std::env::var_os("VICTORY_SPARE_SCALE").as_deref().and_then(|v| v.to_str()) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::residency::limited_host_ram(),
+    })
 }
 
 fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {

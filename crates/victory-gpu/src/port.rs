@@ -102,7 +102,7 @@ fn resolve_port_mode(raw: Option<&str>, adapter_name: Option<&str>) -> bool {
     }
 }
 
-pub(crate) fn on() -> bool {
+pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #1.
     *ON.get_or_init(|| {

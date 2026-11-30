@@ -168,11 +168,17 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 /// RAM the L0 caches of ours add up past the 8 GiB Windows gives the card
 /// (issue #1520).
 fn kept() -> u64 {
-    match (on_card(), crate::residency::small_host_ram()) {
-        (true, true) => 64 << 20,
-        (true, false) => 256 << 20,
-        (false, true) => 128 << 20,
-        (false, false) => 768 << 20,
+    match (
+        on_card(),
+        crate::residency::small_host_ram(),
+        crate::residency::limited_host_ram(),
+    ) {
+        (true, true, _) => 64 << 20,
+        (true, false, true) => 128 << 20,
+        (true, false, false) => 256 << 20,
+        (false, true, _) => 128 << 20,
+        (false, false, true) => 256 << 20,
+        (false, false, false) => 768 << 20,
     }
 }
 

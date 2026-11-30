@@ -51,9 +51,10 @@ fn first() -> usize {
         // A fraction on a small host: these are L0 buffers, and with under
         // 24 GiB of RAM the L0 caches of ours add up past the 8 GiB Windows
         // gives the card (issue #1520). A switch decides as before.
-        crate::residency::scaled_default(
+        crate::residency::tiered_default(
             std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<u64>().ok()),
             512,
+            1024,
             4096,
         )
         .min(16384) as usize

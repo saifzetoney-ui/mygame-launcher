@@ -261,8 +261,10 @@ impl Worker {
             value += 1;
             if let Err(e) = self.copy(&jobs, value) {
                 tracing::warn!(error = %e, "uploads ahead did not run");
+                abort(jobs);
+            } else {
+                finish(jobs);
             }
-            finish(jobs);
         }
     }
 
@@ -294,6 +296,22 @@ impl Job {
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         let (s, texture) = (&self.staging, &self.copy.texture);
+        // Pooled textures reuse heap blocks that may have held another texture
+        // previously; emit an aliasing barrier before first copying into them.
+        if !s.uploaded.load(Relaxed) && crate::pool::is_pooled(texture) {
+            let aliasing = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: std::mem::ManuallyDrop::new(None),
+                        pResourceAfter: std::mem::ManuallyDrop::new(Some(texture.clone())),
+                    }),
+                },
+            };
+            // SAFETY: open copy list and live pooled texture; CopyTextureRegion below awaits aliasing completion.
+            unsafe { crate::barstat::rb(list, &[aliasing]) };
+        }
         for (i, footprint) in s.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -312,6 +330,16 @@ impl Job {
             // SAFETY: the caller's.
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
+    }
+}
+
+/// Clears state for a failed ahead batch so slots retry via the normal path
+/// instead of flipping to an uncopied resource.
+fn abort(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        job.staging.dirty.store(true, Relaxed);
+        job.copy.ahead.store(0, Relaxed);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
 }
 

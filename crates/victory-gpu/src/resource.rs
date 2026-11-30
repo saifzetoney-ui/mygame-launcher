@@ -3628,9 +3628,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let frame = crate::frame::current();
     let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
     let evict_idle_ms = if over_budget {
-        3_000
+        8_000
     } else {
-        idle_ms.clamp(4_000, 15_000)
+        idle_ms.clamp(12_000, 30_000)
     };
     let cutoff = {
         let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
@@ -3689,7 +3689,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let all = textures();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
-    let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
+    let protect_ms = if over_budget { 15_000 } else { PROTECT_MS };
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };

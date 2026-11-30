@@ -96,7 +96,7 @@ mod mesh_rest;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
-mod port;
+pub mod port;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
